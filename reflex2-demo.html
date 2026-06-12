@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reflex 2 Frame Warp — 360° Aim Trainer</title>
+<title>Reflex 2 Frame Warp — Aim Trainer</title>
 <style>
   :root{
     --ink:#e6edf3; --muted:#8b949e; --accent:#58a6ff;
@@ -89,7 +89,7 @@
 <div id="toast"></div>
 
 <div id="hud">
-  <h1>Reflex 2 Frame Warp <small>360° warp</small></h1>
+  <h1>Reflex 2 Frame Warp <small>aim trainer</small></h1>
   <p class="small"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move · <kbd>Shift</kbd> sprint · <kbd>Q</kbd> dash · <kbd>C</kbd> slide · <kbd>Space</kbd> jump · <kbd>click</kbd> shoot</p>
   <p class="small">Hotkeys: <kbd>T</kbd> teleport · <kbd>1</kbd>-<kbd>4</kbd> weapon · <kbd>F</kbd> warp · <kbd>[</kbd>/<kbd>]</kbd> render fps · <kbd>-</kbd>/<kbd>=</kbd> sens (<kbd>Shift</kbd> fine) · <kbd>Enter</kbd> fullscreen</p>
 
@@ -139,10 +139,8 @@
 
   <hr>
   <label class="tg"><input type="checkbox" id="tWarp" checked> Frame Warp (rotation, late-sampled)</label>
+  <label class="tg"><input type="checkbox" id="tGaps"> Show warp gaps (inpaint zone)</label>
   <label class="tg"><input type="checkbox" id="tSync" checked> GPU queue limiter (Reflex low-latency)</label>
-  <div class="small">Warp render FOV: <b id="fovLbl" style="color:var(--accent)">360° (full cube)</b><br>
-  wider = flick-proof but costlier; 360° renders all 6 cube faces</div>
-  <input type="range" id="fovSl" min="80" max="180" step="5" value="180">
   <div class="small">Game render rate (requested fps)</div>
   <div class="fpsRow">
     <input type="range" id="simHz" min="1" max="240" step="1" value="30">
@@ -162,8 +160,9 @@
   <div class="row"><span>Measured latency (warp OFF)</span><span class="bad" id="rLatOff">—</span></div>
   <div class="row"><span>Desync canvas (tear allowed)</span><span id="rDesync">—</span></div>
   <div class="row"><span>Input path</span><span id="rInput">—</span></div>
-  <p class="small">Each game frame renders a full 360° cubemap, so the rotation
-  warp never runs out of pixels no matter how hard you flick.</p>
+  <p class="small">Each game frame renders with a guard-band FOV wider than the
+  display, giving the rotation warp margin to reveal; very hard flicks can
+  out-run the band and smear at the edge until the next render.</p>
 </div>
 
 <div id="bigstate">
@@ -173,11 +172,10 @@
 </div>
 
 <div id="start"><div>
-  <h2>Reflex 2 Frame Warp — 360° Aim Trainer</h2>
+  <h2>Reflex 2 Frame Warp — Aim Trainer</h2>
   <p>A low-fps render, warped to your <b>latest mouse aim</b> every display
-  refresh from a full <b>360° cubemap</b>. Two combat maps (open world &amp; a
-  3-floor facility), enemy waves with a boss every 10th level, and a Kovaak's
-  style aim range (<b>T</b>).</p>
+  refresh. Two combat maps (open world &amp; a 3-floor facility), enemy waves
+  with a boss every 10th level, and a Kovaak's style aim range (<b>T</b>).</p>
   <p>Click to enter. <b>F</b> toggles the warp — feel the latency difference.
   <b>Q</b> dash, <b>C</b> slide, momentum carries.</p>
 </div></div>
@@ -193,12 +191,14 @@ const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
 
 /* =========================================================
    sim pass  — at the requested rate: step the game (player,
-               enemies, world) and render a 360° color cubemap.
-   warp pass — every display refresh: project the cubemap
-               through the latest late-sampled mouse aim.
-   Rotation-only warp (no positional smoothing), zero gaps.
+               enemies, world) and render one frame with a
+               guard-band FOV wider than the display.
+   warp pass — every display refresh: reproject that frame to
+               the latest late-sampled mouse aim.
+   Rotation-only warp, like Reflex 2.
    ========================================================= */
 const DISPLAY_FOV = 75;
+const GUARD_FOV = 92;
 const SKY_DIST = 700;
 
 const glCanvas = document.createElement('canvas');
@@ -222,9 +222,15 @@ renderer.shadowMap.autoUpdate = false;
 renderer.autoClear = false;
 document.getElementById('app').appendChild(renderer.domElement);
 
-const colorRT = new THREE.WebGLCubeRenderTarget(2048,
-  { generateMipmaps:false, minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter });
-const colorCubeCam = new THREE.CubeCamera(0.1, 900, colorRT);
+/* guard-band render target — the world renders into this at sim rate */
+function makeRT2D(){
+  const px = Math.min(devicePixelRatio, 2);
+  return new THREE.WebGLRenderTarget(
+    Math.round(innerWidth*px), Math.round(innerHeight*px),
+    { samples: 4, depthBuffer: true });
+}
+let rt2d = makeRT2D();
+const guardCam = new THREE.PerspectiveCamera(GUARD_FOV, innerWidth/innerHeight, 0.1, 900);
 
 /* ---------- world scene ---------- */
 const scene = new THREE.Scene();
@@ -1198,45 +1204,47 @@ function teleport(toRange){
   applyArea();
 }
 
-/* ---------- warp pass: rotation-only, 360° cubemap ---------- */
+/* ---------- warp pass: reproject the guard-band frame ----------
+   The render target holds linear-light values; the canvas expects
+   sRGB. three.js only applies that transform for its built-in
+   materials, so this raw blit must convert or everything shows
+   too dark. Flicks beyond the guard band smear at the edge. */
 const warpScene = new THREE.Scene();
-const warpUniforms = {
-  uColor:     { value: colorRT.texture },
-  uRenderPos: { value: new THREE.Vector3() },
-  uVPc:       { value: new THREE.Matrix4() },
+const warp2DUniforms = {
+  uTex:  { value: rt2d.texture },
+  uRot:  { value: new THREE.Matrix3() },   // rendered⁻¹ · current
+  uTanD: { value: new THREE.Vector2() },   // tan(halfFov) display
+  uTanR: { value: new THREE.Vector2() },   // tan(halfFov) rendered
 };
-const warpMat = new THREE.ShaderMaterial({
-  uniforms: warpUniforms,
-  glslVersion: THREE.GLSL3,
-  side: THREE.DoubleSide,
+const warp2DMat = new THREE.ShaderMaterial({
+  uniforms: warp2DUniforms,
   depthTest: false, depthWrite: false,
   vertexShader: `
-    uniform vec3 uRenderPos;
-    uniform mat4 uVPc;
-    out vec3 vDir;
-    void main(){
-      vec3 d = normalize(position);
-      vDir = d;
-      gl_Position = uVPc * vec4(uRenderPos + d * 100.0, 1.0);
-    }`,
+    varying vec2 vUv;
+    void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
   fragmentShader: `
-    uniform samplerCube uColor;
-    in vec3 vDir;
-    out vec4 fragColor;
-    // the cubemap holds linear-light values; the canvas expects sRGB.
-    // three.js only applies this transform for its built-in materials,
-    // so a raw blit must do it manually or everything shows too dark.
+    uniform sampler2D uTex;
+    uniform mat3 uRot;
+    uniform vec2 uTanD, uTanR;
+    varying vec2 vUv;
     vec3 lin2srgb(vec3 c){
       return mix(c*12.92, 1.055*pow(c, vec3(1.0/2.4)) - 0.055,
                  step(vec3(0.0031308), c));
     }
     void main(){
-      fragColor = vec4(lin2srgb(clamp(texture(uColor, vDir).rgb, 0.0, 1.0)), 1.0);
+      vec2 ndc = vUv * 2.0 - 1.0;
+      vec3 ray = vec3(ndc.x * uTanD.x, ndc.y * uTanD.y, -1.0);
+      vec3 r = uRot * ray;
+      vec2 uv = vec2(r.x / (-r.z * uTanR.x), r.y / (-r.z * uTanR.y)) * 0.5 + 0.5;
+      bool out_ = (r.z >= 0.0) || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)));
+      vec3 col = texture2D(uTex, clamp(uv, 0.0, 1.0)).rgb;
+      if (out_) col *= 0.55;   // out-ran the guard band: edge smear
+      gl_FragColor = vec4(lin2srgb(clamp(col, 0.0, 1.0)), 1.0);
     }`
 });
-const warpMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 88), warpMat);
-warpMesh.frustumCulled = false;
-warpScene.add(warpMesh);
+const warp2DMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), warp2DMat);
+warp2DMesh.frustumCulled = false;
+warpScene.add(warp2DMesh);
 
 /* ---------- gun viewmodel ---------- */
 const gunScene = new THREE.Scene();
@@ -1625,6 +1633,7 @@ const qRendered = new THREE.Quaternion();
 const posRendered = new THREE.Vector3();
 const eul = new THREE.Euler(0, 0, 0, 'YXZ');
 const tmpQ = new THREE.Quaternion();
+const tmpM4 = new THREE.Matrix4();
 let gpuFence = null;
 
 /* rAF normally; slow timer fallback when the window is hidden */
@@ -1658,18 +1667,22 @@ function frame(now){
 
   const warpOn = $('tWarp').checked;
 
-  /* ----- warp pass: rotation-only on the 360° cube ----- */
-  cameraD.position.copy(posRendered);
+  /* ----- warp pass: late-sample the mouse, reproject to it ----- */
   if (warpOn){
     eul.set(pitch, yaw, 0);
     cameraD.quaternion.setFromEuler(eul);
   } else {
     cameraD.quaternion.copy(qRendered);
   }
-  cameraD.updateMatrixWorld();
-  warpUniforms.uVPc.value.multiplyMatrices(
-    cameraD.projectionMatrix, cameraD.matrixWorldInverse);
-  warpUniforms.uRenderPos.value.copy(posRendered);
+  tmpQ.copy(qRendered).invert().multiply(cameraD.quaternion);
+  tmpM4.makeRotationFromQuaternion(tmpQ);
+  warp2DUniforms.uRot.value.setFromMatrix4(tmpM4);
+  const aspect = innerWidth/innerHeight;
+  const tD = Math.tan(THREE.MathUtils.degToRad(DISPLAY_FOV)/2);
+  const tR = Math.tan(THREE.MathUtils.degToRad(GUARD_FOV)/2);
+  warp2DUniforms.uTanD.value.set(tD*aspect, tD);
+  warp2DUniforms.uTanR.value.set(tR*aspect, tR);
+  warp2DUniforms.uTex.value = rt2d.texture;
 
   renderer.clear();
   renderer.render(warpScene, cameraD);
@@ -1725,7 +1738,7 @@ function frame(now){
   }
   prevMeasuredInputT = lastInputT;
 
-  /* ----- sim pass: step game + render the 360° cubemap ----- */
+  /* ----- sim pass: step game + render the guard-band frame ----- */
   simAcc += dt;
   const simDt = 1/simHz;
   if (simAcc >= simDt){
@@ -1741,8 +1754,13 @@ function frame(now){
 
     skyDome.position.copy(camera.position);
     renderer.shadowMap.needsUpdate = true;
-    colorCubeCam.position.copy(camera.position);
-    colorCubeCam.update(renderer, scene);
+    guardCam.position.copy(camera.position);
+    guardCam.quaternion.copy(qRendered);
+    guardCam.updateMatrixWorld();
+    renderer.setRenderTarget(rt2d);
+    renderer.clear();
+    renderer.render(scene, guardCam);
+    renderer.setRenderTarget(null);
     simCount++;
   }
 
@@ -1788,7 +1806,13 @@ addEventListener('resize', () => {
   cameraD.updateProjectionMatrix();
   gunCam.aspect = innerWidth/innerHeight;
   gunCam.updateProjectionMatrix();
+  guardCam.aspect = innerWidth/innerHeight;
+  guardCam.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
+  rt2d.dispose();
+  rt2d = makeRT2D();
+  warp2DUniforms.uTex.value = rt2d.texture;
+  simAcc = 1e9;
 });
 
 setSimHz(30);
